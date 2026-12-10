@@ -1,0 +1,11 @@
+region = "us-east-1"
+# profile = "my-profile"
+
+# Existing private subnets (same VPC). Their 0.0.0.0/0 route (e.g. to a
+# Transit Gateway / inspection VPC) is the Lambda's only egress path.
+subnet_ids = [
+  "subnet-0123456789abcdef0",
+  "subnet-0fedcba9876543210",
+]
+
+# schedule_expression = "rate(5 minutes)"

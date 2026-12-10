@@ -1,0 +1,21 @@
+**/.terraform/*
+*.tfstate
+*.tfstate.*
+crash.log
+crash.*.log
+*.tfvars
+*.tfvars.json
+!*.tfvars.example
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+.terraform.tfstate.lock.info
+.terraformrc
+terraform.rc
+__pycache__/
+*.zip
+.DS_Store
+*.tfplan
+# Lock files are committed for runnable examples only, not for modules
+modules/**/.terraform.lock.hcl
