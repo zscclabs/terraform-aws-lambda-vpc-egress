@@ -203,7 +203,7 @@ run "module_wiring" {
   }
 
   assert {
-    condition     = toset([for s in data.archive_file.code.source : s.filename]) == toset(["handler.py", "trust_store.py"])
+    condition     = toset([for s in data.archive_file.code.source : s.filename]) == toset(["handler.py", "tls_inspection.py", "trust_store.py"])
     error_message = "Without extra CAs the zip must hold exactly the code files."
   }
 }
@@ -227,7 +227,7 @@ run "ca_cert_packaging" {
   }
 
   assert {
-    condition     = toset([for s in data.archive_file.code.source : s.filename]) == toset(["handler.py", "trust_store.py", "certs/zscaler-root-ca.pem"])
+    condition     = toset([for s in data.archive_file.code.source : s.filename]) == toset(["handler.py", "tls_inspection.py", "trust_store.py", "certs/zscaler-root-ca.pem"])
     error_message = "The zip must hold the code plus certs/zscaler-root-ca.pem."
   }
 

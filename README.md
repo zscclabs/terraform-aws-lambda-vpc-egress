@@ -1,6 +1,6 @@
 # terraform-aws-lambda-vpc-egress
 
-A Python Lambda that runs on a schedule, calls `https://ipinfo.io/json` and logs the response. It shows which public IP and network your VPC's egress path really uses.
+A Python Lambda that runs on a schedule, calls `https://ipinfo.io/json` and logs the response. It shows which public IP and network your VPC's egress path really uses, and whether the connection was TLS-inspected (for example by Zscaler).
 
 - **No public endpoint.** There is no function URL, no API Gateway and no resource-based invoke permission. Only EventBridge Scheduler can invoke it, through a role limited to this one function.
 - **All egress through an existing VPC.** The function attaches to existing private subnets. Its traffic follows those subnets' `0.0.0.0/0` route, for example to a Transit Gateway and an inspection/egress VPC.
@@ -40,9 +40,10 @@ sequenceDiagram
   L->>R: DNS ipinfo.io
   L->>T: HTTPS :443
   T-->>L: cert for ipinfo.io re-signed by Zscaler Root CA (trusted via merged bundle)
+  Note over L: verified chain ends at a certs/*.pem CA<br/>→ ssl_inspection = true
   T->>I: GET /json (source = central egress IP)
   I-->>L: {"ip": ..., "org": ...}
-  L->>C: {"msg":"ipinfo","ip":...,"raw":{...}}
+  L->>C: {"msg":"ipinfo","ip":...,"ssl_inspection":true,"tls":{...},"raw":{...}}
 ```
 
 ## Layout
@@ -54,8 +55,10 @@ modules/scheduled-vpc-lambda/      # Lambda + SG + IAM + log group + schedule (n
 examples/ipinfo-logger/            # use case: provider config, random suffix, code, tests
   certs/zscaler-root-ca.crt        # TLS inspection root CA, added to the Lambda trust store
   src/handler.py                   # stdlib-only ipinfo caller
+  src/tls_inspection.py            # detects TLS inspection from the verified certificate chain
   src/trust_store.py               # merges extra CAs into the process root store at cold start
   tests/ipinfo_logger.tftest.hcl   # offline Terraform tests (mock AWS)
+  tests/test_tls_inspection.py     # Python unit tests for inspection detection (local TLS server)
   tests/test_trust_store.py        # Python unit tests for the trust-store merge
   terraform.tfvars.example
 ```
@@ -111,6 +114,31 @@ To rotate the CA, replace `certs/zscaler-root-ca.crt`, or add a file to `extra_c
 
 Current certificate: `CN=Zscaler Root CA`, valid until 2052-06-20, SHA-256 `B5:CA:18:B6:68:D1:D8:5B:51:E9:64:EE:06:40:7B:0D:88:E4:8D:F6:DA:AB:D5:9E:93:F5:B7:4C:29:22:99:97`.
 
+### Detecting SSL inspection
+
+Every run also records whether the call to ipinfo.io was inspected. `src/tls_inspection.py` does this without extra dependencies:
+
+1. At cold start it loads the SHA-256 fingerprint of every certificate in `certs/*.pem`, the same CAs the trust store adds.
+2. After the TLS handshake, before sending the request, it reads the chain OpenSSL verified (`SSLSocket.get_verified_chain()`, Python 3.13+). The chain ends at the root CA that was trusted.
+3. If any certificate in that chain matches a packaged CA by fingerprint, `ssl_inspection` is `true` and `tls.inspected_by` names the CA file. Otherwise the connection reached a public root directly, which happens with no inspection or an SSL bypass rule.
+
+The fields are added to the existing `ipinfo` log line:
+
+```json
+{"msg": "ipinfo", "ip": "136.226.x.x", "org": "AS22616 ZSCALER, INC.", "...": "...",
+ "ssl_inspection": true,
+ "tls": {"inspected_by": "zscaler-root-ca",
+         "leaf_issuer": "Zscaler Intermediate Root CA (zscalertwo.net) (t)",
+         "root": "Zscaler Root CA",
+         "root_sha256": "b5ca18b668d1d85b51e964ee06407b0d88e48df6daabd59e93f5b74c29229997",
+         "chain_length": 4, "version": "TLSv1.3"},
+ "raw": {"...": "..."}}
+```
+
+Without inspection you see `"ssl_inspection": false`, `inspected_by: null` and the public root, for example `ISRG Root X1`. The fingerprint match works for any inspection CA you add to `extra_ca_cert_files`, not only Zscaler. If the check itself fails, the function logs a warning, sets `ssl_inspection` to `null` and still calls ipinfo.io. If the inspection CA isn't trusted at all, the handshake fails first and the run logs `CERTIFICATE_VERIFY_FAILED` as before.
+
+Python 3.13+ verifies with `VERIFY_X509_STRICT`, which rejects CA certificates without a key-usage extension. The packaged Zscaler root and the intermediates it issues pass. When testing the code on a workstation, though, the host's CA bundle may hold an older `Zscaler Root CA` (for example, exported from the macOS keychain) that has no key usage. OpenSSL can anchor on that copy and fail with `CA cert does not include key usage extension`. The Lambda runtime's bundle has no Zscaler certificates, so it isn't affected.
+
 ## Deploy
 
 ```bash
@@ -133,6 +161,13 @@ aws lambda invoke --function-name "$FN" --region "$REGION" --cli-binary-format r
 # Follow the scheduled runs
 aws logs tail "/aws/lambda/$FN" --follow --region "$REGION"
 
+# Was each run TLS-inspected? (CloudWatch Logs Insights)
+QID=$(aws logs start-query --log-group-name "/aws/lambda/$FN" --region "$REGION" \
+  --start-time $(( $(date +%s) - 3600 )) --end-time $(date +%s) \
+  --query-string 'filter msg = "ipinfo" | fields @timestamp, ip, ssl_inspection, tls.inspected_by, tls.leaf_issuer, tls.root | sort @timestamp desc' \
+  --query queryId --output text)
+sleep 5; aws logs get-query-results --query-id "$QID" --region "$REGION"
+
 # Schedule state and target
 aws scheduler get-schedule --name "$(terraform output -raw schedule_name)" --region "$REGION"
 
@@ -153,8 +188,10 @@ terraform fmt -recursive -check
 cd examples/ipinfo-logger
 terraform init -backend=false && terraform validate
 terraform test
-python3 -m unittest discover -s tests -v   # trust-store merge
+python3 -m unittest discover -s tests -v   # trust store and inspection detection
 ```
+
+The Python tests need Python 3.13+ and the `openssl` CLI. The inspection tests start a local HTTPS server on 127.0.0.1 with a throwaway root, intermediate and leaf that `openssl` generates at test time, so no keys are kept in the repo. On older Python or without `openssl` they are skipped.
 
 They cover:
 
@@ -162,4 +199,5 @@ They cover:
 - Wiring: subnets, SG and VPC on the function, schedule target and role, runtime, `TARGET_URL`, a single TCP 443 egress rule and no ingress.
 - The disabled-schedule toggle.
 - CA packaging: the zip holds `certs/<name>.pem` containing only the PEM block, and `EXTRA_CA_CERTS_DIR` is set only when certificates are given.
+- Inspection detection (Python): a chain ending at a packaged CA is reported as inspected, with issuer, root and chain length; a chain to any other root is not; no packaged CAs means not inspected; the Zscaler certificate loads with its known fingerprint; `handler.fetch()` returns the body and the inspection result end to end and rejects non-HTTPS URLs.
 - Validation failures for empty or malformed `subnet_ids`, a bad `schedule_expression`, a bad `log_retention_days`, an out-of-range `timeout`, and a non-PEM or badly named CA certificate.
